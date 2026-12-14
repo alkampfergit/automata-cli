@@ -10,6 +10,8 @@ see [docs/maintenance.md](docs/maintenance.md#changelog) for how to keep this fi
 
 ## [Unreleased]
 
+## [0.16.0] - 2026-12-14
+
 ### Added
 
 - `automata git publish-release --resume` finishes a gitflow release whose `release/<version>` branch already exists,
