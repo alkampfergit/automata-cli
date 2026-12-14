@@ -1196,11 +1196,15 @@ type GitResult = { stdout: string; stderr: string; status: number };
 function classifyGitCall(args: string[]): string {
   const [a0, a1] = args;
   if (a0 === "rev-parse" && a1 === "--abbrev-ref") return "current-branch";
+  if (a0 === "rev-parse" && args.at(-1)?.startsWith("refs/heads/release/")) return "local-release";
+  if (a0 === "rev-parse" && args.at(-1)?.startsWith("refs/remotes/origin/release/")) return "local-release";
+  if (a0 === "show") return "show";
   if (a0 === "rev-parse" && a1 === "--verify") return "local-trunk";
   if (a0 === "status") return "status";
   if (a0 === "symbolic-ref") return "origin-head";
   if (a0 === "ls-remote" && a1 === "--symref") return "symref";
   if (a0 === "ls-remote" && args.at(-1) === "refs/heads/develop") return "develop-probe";
+  if (a0 === "ls-remote" && args.at(-1)?.startsWith("refs/heads/release/")) return "release-probe";
   if (a0 === "ls-remote") return "probe";
   if (a0 === "fetch") return "fetch";
   if (a0 === "describe") return "describe";
@@ -1218,6 +1222,9 @@ function publishDefaults(): Record<string, GitResult> {
     symref: ok("ref: refs/heads/master\tHEAD\n"),
     probe: ok("abc\trefs/heads/master\n"),
     "develop-probe": ok("abc\trefs/heads/develop\n"),
+    "release-probe": fail("", 2),
+    "local-release": fail("", 1),
+    show: fail("", 128),
     fetch: ok(""),
     describe: ok("1.2.0\n"),
     "tag-list": ok(""),
@@ -1225,6 +1232,10 @@ function publishDefaults(): Record<string, GitResult> {
     behind: ok("0\n"),
     other: ok(""),
   };
+}
+
+function publishDefaultsForTest(): Record<string, GitResult> {
+  return publishDefaults();
 }
 
 function stubPublish(overrides: Record<string, GitResult> = {}): void {
@@ -1380,9 +1391,12 @@ describe("git publish-release command: preconditions", () => {
     expect(out.stdout).toContain("Trunk branch: trunk (configured as git.trunkBranch)");
     const verbs = executedGitArgs().map((args) => args[0]);
     expect(verbs).not.toContain("symbolic-ref");
-    // The only remote query left is the release-flow probe for origin/develop.
+    // The only remote queries left are the flow probe and the release-branch probe.
     const lsRemote = executedGitArgs().filter((args) => args[0] === "ls-remote");
-    expect(lsRemote).toEqual([["ls-remote", "--exit-code", "origin", "refs/heads/develop"]]);
+    expect(lsRemote).toEqual([
+      ["ls-remote", "--exit-code", "origin", "refs/heads/develop"],
+      ["ls-remote", "--exit-code", "origin", "refs/heads/release/1.3.0"],
+    ]);
     expect(out.stdout).toContain("git push origin develop trunk 1.3.0");
     expect(out.exitCode).toBeUndefined();
   });
@@ -2603,5 +2617,189 @@ describe("gitService branch primitives", () => {
       ["reset", "--hard", "refs/remotes/origin/dependabot/bump"],
       expect.anything(),
     );
+  });
+});
+
+describe("git publish-release command: existing release branch and gitflow trunk", () => {
+  let out: ReturnType<typeof captureStreams>;
+  const MUTATORS = new Set(["checkout", "merge", "tag", "push", "branch", "commit"]);
+
+  beforeEach(() => {
+    mockSpawnSync.mockReset();
+    mockReadConfig.mockReset();
+    mockReadRawConfig.mockReset();
+    mockReadRawConfig.mockReturnValue({});
+    mockReadConfig.mockReturnValue({});
+    mockReadChangelog.mockReset();
+    mockReadChangelog.mockReturnValue(null);
+    out = captureStreams();
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vi.resetModules();
+  });
+
+  function mutators(): string[] {
+    return executedGitArgs().filter((a) => !(a[0] === "tag" && a[1] === "-l")).map((a) => a[0]).filter((v) => MUTATORS.has(v));
+  }
+
+  async function run(...extra: string[]): Promise<void> {
+    const { gitCommand } = await import("../../src/commands/git.js");
+    await gitCommand.parseAsync(["node", "git", "publish-release", "1.3.0", ...extra]);
+  }
+
+  it("uses master when origin/HEAD points to develop and master is the only other trunk", async () => {
+    stubPublish({
+      "origin-head": ok("refs/remotes/origin/develop\n"),
+      probe: fail("", 2),
+    });
+    // main absent (exit 2), master present.
+    mockSpawnSync.mockImplementation((_c?: string, args?: string[]) => {
+      if (args === undefined) return ok("");
+      const ref = args.at(-1);
+      if (args[0] === "ls-remote" && ref === "refs/heads/master") return ok("abc\trefs/heads/master\n");
+      if (args[0] === "ls-remote" && ref === "refs/heads/main") return fail("", 2);
+      if (args[0] === "symbolic-ref") return ok("refs/remotes/origin/develop\n");
+      return { ...publishDefaultsForTest()[classifyGitCall(args)] };
+    });
+
+    await run("--dry-run");
+
+    expect(out.stdout).toContain("Trunk branch: master (gitflow convention");
+    expect(out.stdout).toContain("git push origin develop master 1.3.0");
+    expect(mutators()).toEqual([]);
+  });
+
+  it("refuses an ambiguous trunk before any state change", async () => {
+    mockSpawnSync.mockImplementation((_c?: string, args?: string[]) => {
+      if (args === undefined) return ok("");
+      if (args[0] === "symbolic-ref") return ok("refs/remotes/origin/develop\n");
+      if (args[0] === "ls-remote" && args.at(-1) === "refs/heads/main") return fail("", 2);
+      if (args[0] === "ls-remote" && args.at(-1) === "refs/heads/master") return fail("", 2);
+      return { ...publishDefaultsForTest()[classifyGitCall(args)] };
+    });
+
+    await expect(run("--dry-run")).rejects.toThrow("process.exit(1)");
+
+    expect(out.stderr).toContain("ambiguous");
+    expect(out.stderr).toContain("git-trunk-branch");
+    expect(mutators()).toEqual([]);
+  });
+
+  it("keeps an explicitly configured develop trunk", async () => {
+    mockReadRawConfig.mockReturnValue({ git: { trunkBranch: "develop" } });
+    stubPublish();
+
+    await run("--dry-run");
+
+    expect(out.stdout).toContain("Trunk branch: develop (configured as git.trunkBranch)");
+  });
+
+  it("refuses an existing release branch on origin without --resume, in --dry-run too", async () => {
+    stubPublish({ "release-probe": ok("abc\trefs/heads/release/1.3.0\n") });
+
+    await expect(run("--dry-run")).rejects.toThrow("process.exit(1)");
+
+    expect(out.stderr).toContain("release/1.3.0 already exists on origin");
+    expect(out.stderr).toContain("--resume");
+    expect(out.stdout).not.toContain("checkout -b release/1.3.0");
+    expect(mutators()).toEqual([]);
+  });
+
+  it("refuses an existing local release branch without --resume", async () => {
+    stubPublish();
+    mockSpawnSync.mockImplementation((_c?: string, args?: string[]) => {
+      if (args === undefined) return ok("");
+      if (args[0] === "rev-parse" && args.at(-1) === "refs/heads/release/1.3.0") return ok("abc\n");
+      return { ...publishDefaultsForTest()[classifyGitCall(args)] };
+    });
+
+    await expect(run()).rejects.toThrow("process.exit(1)");
+
+    expect(out.stderr).toContain("already exists locally");
+    expect(mutators()).toEqual([]);
+  });
+
+  it("--resume prints a plan that merges the remote branch and never creates it", async () => {
+    mockSpawnSync.mockImplementation((_c?: string, args?: string[]) => {
+      if (args === undefined) return ok("");
+      if (_c === "gh") return ok("[]");
+      if (args[0] === "ls-remote" && args.at(-1) === "refs/heads/release/1.3.0") return ok("abc\trefs/heads/release/1.3.0\n");
+      return { ...publishDefaultsForTest()[classifyGitCall(args)] };
+    });
+
+    await run("--dry-run", "--resume");
+
+    expect(out.stdout).not.toContain("checkout -b release/1.3.0");
+    expect(out.stdout).toContain("git merge --no-ff origin/release/1.3.0");
+    expect(out.stdout).not.toContain("git branch -d");
+    expect(out.stdout).toContain("git push origin develop master 1.3.0");
+    expect(mutators()).toEqual([]);
+  });
+
+  it("--resume without a release branch refuses", async () => {
+    stubPublish();
+
+    await expect(run("--dry-run", "--resume")).rejects.toThrow("process.exit(1)");
+
+    expect(out.stderr).toContain("Nothing to resume");
+  });
+
+  it("--resume refuses when the open PR targets another branch than the trunk", async () => {
+    mockSpawnSync.mockImplementation((cmd?: string, args?: string[]) => {
+      if (args === undefined) return ok("");
+      if (cmd === "gh") return ok('[{"number":115,"baseRefName":"main"}]');
+      if (args[0] === "ls-remote" && args.at(-1) === "refs/heads/release/1.3.0") return ok("abc\trefs/heads/release/1.3.0\n");
+      return { ...publishDefaultsForTest()[classifyGitCall(args)] };
+    });
+
+    await expect(run("--dry-run", "--resume")).rejects.toThrow("process.exit(1)");
+
+    expect(out.stderr).toContain("#115");
+    expect(out.stderr).toContain("targets 'main'");
+    expect(mutators()).toEqual([]);
+  });
+
+  it("--resume refuses when the pull-request state cannot be read", async () => {
+    mockSpawnSync.mockImplementation((cmd?: string, args?: string[]) => {
+      if (args === undefined) return ok("");
+      if (cmd === "gh") return fail("gh: not logged in");
+      if (args[0] === "ls-remote" && args.at(-1) === "refs/heads/release/1.3.0") return ok("abc\trefs/heads/release/1.3.0\n");
+      return { ...publishDefaultsForTest()[classifyGitCall(args)] };
+    });
+
+    await expect(run("--dry-run", "--resume")).rejects.toThrow("process.exit(1)");
+
+    expect(out.stderr).toContain("pull-request state");
+    expect(mutators()).toEqual([]);
+  });
+
+  it("--resume does not report success while the release pull request is still open", async () => {
+    mockSpawnSync.mockImplementation((cmd?: string, args?: string[]) => {
+      if (args === undefined) return ok("");
+      if (cmd === "gh") {
+        return args[1] === "view" ? ok('{"state":"OPEN"}') : ok('[{"number":115,"baseRefName":"master"}]');
+      }
+      if (args[0] === "ls-remote" && args.at(-1) === "refs/heads/release/1.3.0") return ok("abc\trefs/heads/release/1.3.0\n");
+      if (args[0] === "ls-remote" && args.includes("refs/tags/1.3.0")) {
+        return ok("aaa\trefs/heads/master\naaa\trefs/tags/1.3.0\n");
+      }
+      if (args[0] === "rev-parse" && args.at(-1) === "refs/heads/master") return ok("aaa\n");
+      return { ...publishDefaultsForTest()[classifyGitCall(args)] };
+    });
+
+    await expect(run("--resume")).rejects.toThrow("process.exit(1)");
+
+    expect(out.stderr).toContain("#115");
+    expect(out.stdout).not.toContain("published successfully");
+  }, 30_000);
+
+  it("--resume is refused in the trunk flow", async () => {
+    stubPublish({ "develop-probe": fail("", 2), "current-branch": ok("master\n") });
+
+    await expect(run("--resume")).rejects.toThrow("process.exit(1)");
+
+    expect(out.stderr).toContain("gitflow");
   });
 });

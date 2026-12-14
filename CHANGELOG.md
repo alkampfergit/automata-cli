@@ -10,7 +10,19 @@ see [docs/maintenance.md](docs/maintenance.md#changelog) for how to keep this fi
 
 ## [Unreleased]
 
-_No unreleased changes._
+## [0.16.0] - 2026-12-14
+
+### Added
+
+- `automata git publish-release --resume` finishes a gitflow release whose `release/<version>` branch already exists,
+  without creating or deleting the branch. It then checks that `origin` has the trunk and the tag and that the release pull request is merged,
+  and refuses to resume when the pull-request state cannot be read.
+
+### Changed
+
+- `publish-release` refuses, before any change, when `release/<version>` already exists and `--resume` is not given.
+- In the gitflow flow, `publish-release` no longer uses `develop` as the release trunk because `origin/HEAD` points
+  to it. It uses the single `main` or `master` on `origin`, or refuses and asks for `git.trunkBranch`.
 
 ## [0.15.0] - 2026-11-07
 

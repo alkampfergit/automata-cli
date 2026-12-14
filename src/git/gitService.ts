@@ -15,9 +15,13 @@ import {
 import {
   invalidReleaseFlowMessage,
   isReleaseFlow,
+  pickGitflowTrunk,
   planRelease,
+  type ReleaseBranchState,
   type ReleaseFlow,
   type ReleaseFlowSource,
+  type ReleasePr,
+  type ResumePlan,
 } from "./releaseFlow.js";
 
 export interface PrCheck {
@@ -1545,11 +1549,160 @@ export function checkReleasePreconditions(expectedBranch: string): ReleasePrecon
   return { ok: true };
 }
 
-export function publishRelease(version: string, dryRun: boolean, trunk: string, flow: ReleaseFlow): void {
+export type GitflowTrunkResult =
+  | { ok: true; branch: string; source: TrunkSource }
+  | { ok: false; message: string };
+
+/**
+ * Apply the gitflow rule to a detected trunk: `develop` is never the release
+ * trunk unless configured. The remote is asked only when the rule can matter.
+ */
+export function resolveGitflowTrunk(trunk: { branch: string; source: TrunkSource }): GitflowTrunkResult {
+  if (trunk.source === "config" || trunk.branch !== "develop") {
+    return { ok: true, branch: trunk.branch, source: trunk.source };
+  }
+  const present: string[] = [];
+  for (const candidate of TRUNK_CANDIDATES) {
+    const probe = probeRemoteBranch(candidate);
+    if (!probe.ok) {
+      return { ok: false, message: `Could not check whether origin has '${candidate}'.\n${probe.message}` };
+    }
+    if (probe.exists) present.push(candidate);
+  }
+  return pickGitflowTrunk({ branch: trunk.branch, source: trunk.source as "origin-head" | "ls-remote" | "probe" }, present);
+}
+
+export type ReleaseBranchInspection =
+  | { ok: true; state: ReleaseBranchState }
+  | { ok: false; message: string };
+
+type PrLookup = { ok: true; pr: ReleasePr | null } | { ok: false };
+
+/** A failed or malformed `gh` answer is `ok: false` (unknown), never "no pull request". */
+function lookupOpenReleasePr(branch: string): PrLookup {
+  const { stdout, status } = run("gh", [
+    "pr", "list", "--head", branch, "--state", "open", "--json", "number,baseRefName", "--limit", "1",
+  ]);
+  if (status !== 0) return { ok: false };
+  try {
+    const rows = JSON.parse(stdout) as { number: number; baseRefName: string }[];
+    if (!Array.isArray(rows)) return { ok: false };
+    return { ok: true, pr: rows.length > 0 ? { number: rows[0].number, base: rows[0].baseRefName } : null };
+  } catch {
+    return { ok: false };
+  }
+}
+
+function revOf(ref: string): string | null {
+  const { stdout, status } = run("git", ["rev-parse", "--verify", "--quiet", ref]);
+  return status === 0 ? stdout.trim() : null;
+}
+
+/**
+ * Read-only look at `release/<version>`: local, remote (fetched so the tip can be
+ * compared) and the open pull request. A failed `gh` marks the pull request
+ * unknown (`prUnknown`), which `--resume` refuses; a failed remote probe refuses, since "could not ask" is not "absent".
+ */
+export function inspectReleaseBranch(version: string): ReleaseBranchInspection {
+  const branch = `release/${version}`;
+  const probe = probeRemoteBranch(branch);
+  if (!probe.ok) return { ok: false, message: `Could not check origin for ${branch}.\n${probe.message}` };
+  const local = localBranchExists(branch);
+  let diverged = false;
+  if (probe.exists) {
+    const fetched = run("git", ["fetch", "origin", `+refs/heads/${branch}:refs/remotes/origin/${branch}`]);
+    if (fetched.status !== 0) {
+      return { ok: false, message: `Failed to fetch ${branch} from origin.\n${fetched.stderr.trim()}` };
+    }
+    if (local) diverged = revOf(`refs/heads/${branch}`) !== revOf(`refs/remotes/origin/${branch}`);
+  }
+  const lookup: PrLookup = local || probe.exists ? lookupOpenReleasePr(branch) : { ok: true, pr: null };
+  return {
+    ok: true,
+    state: { local, remote: probe.exists, diverged, pr: lookup.ok ? lookup.pr : null, prUnknown: !lookup.ok },
+  };
+}
+
+/** `CHANGELOG.md` as committed at `ref`; `null` when absent, like `readChangelog`. */
+export function readChangelogFromRef(ref: string): string | null {
+  const { stdout, status } = run("git", ["show", `${ref}:CHANGELOG.md`]);
+  return status === 0 ? stdout : null;
+}
+
+/** Throws unless origin now has the trunk tip and the tag this run created. */
+export function verifyReleasePublished(version: string, trunk: string): void {
+  const remote = run("git", ["ls-remote", "origin", `refs/heads/${trunk}`, `refs/tags/${version}`]);
+  if (remote.status !== 0) throw new Error(`Could not verify the release on origin.\n${remote.stderr.trim()}`);
+  const remoteTip = remote.stdout.split("\n").find((l) => l.endsWith(`refs/heads/${trunk}`))?.split(/\s+/)[0];
+  const hasTag = remote.stdout.split("\n").some((l) => l.endsWith(`refs/tags/${version}`));
+  const localTip = revOf(`refs/heads/${trunk}`);
+  if (!hasTag || remoteTip === undefined || remoteTip !== localTip) {
+    throw new Error(
+      `Push finished but origin does not show '${trunk}' at the release commit with tag '${version}'. ` +
+        "Check the remote before retrying.",
+    );
+  }
+}
+
+const PR_MERGED_ATTEMPTS = 5;
+const PR_MERGED_DELAY_MS = 2000;
+
+function pauseMs(ms: number): void {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+}
+
+/**
+ * Throws unless GitHub reports pull request `number` as MERGED. GitHub marks it
+ * merged a moment after the push, so the state is polled a few times.
+ */
+export function verifyReleasePrMerged(number: number, attempts = PR_MERGED_ATTEMPTS, delayMs = PR_MERGED_DELAY_MS): void {
+  let last = "unknown";
+  for (let i = 0; i < attempts; i++) {
+    if (i > 0) pauseMs(delayMs);
+    const { stdout, status, stderr } = run("gh", ["pr", "view", String(number), "--json", "state"]);
+    if (status !== 0) {
+      last = `lookup failed: ${stderr.trim()}`;
+      continue;
+    }
+    try {
+      last = (JSON.parse(stdout) as { state?: string }).state ?? "unknown";
+    } catch {
+      last = "unreadable answer from gh";
+      continue;
+    }
+    if (last === "MERGED") return;
+  }
+  throw new Error(
+    `The refs are on origin, but pull request #${String(number)} is not reported as merged (${last}). ` +
+      "The release is not confirmed complete; check the pull request before telling anyone it is done.",
+  );
+}
+
+/** The release pull request in any state, for the closing report. Best effort. */
+export function describeReleasePr(version: string): string | null {
+  const { stdout, status } = run("gh", [
+    "pr", "list", "--head", `release/${version}`, "--state", "all", "--json", "number,state", "--limit", "1",
+  ]);
+  if (status !== 0) return null;
+  try {
+    const rows = JSON.parse(stdout) as { number: number; state: string }[];
+    return rows.length > 0 ? `Pull request #${String(rows[0].number)} is ${rows[0].state}.` : null;
+  } catch {
+    return null;
+  }
+}
+
+export function publishRelease(
+  version: string,
+  dryRun: boolean,
+  trunk: string,
+  flow: ReleaseFlow,
+  resume: ResumePlan | null = null,
+): void {
   // Read-only, so it runs in a dry run too: it decides which checkout line the
   // gitflow transcript shows, and a dry run that prints a different command from
   // the one a real run would execute is worse than no dry run.
-  const steps = planRelease(flow, version, trunk, flow === "gitflow" && localBranchExists(trunk));
+  const steps = planRelease(flow, version, trunk, flow === "gitflow" && localBranchExists(trunk), resume);
 
   for (const step of steps) {
     if (dryRun) {
