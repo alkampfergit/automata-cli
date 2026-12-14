@@ -1576,16 +1576,20 @@ export type ReleaseBranchInspection =
   | { ok: true; state: ReleaseBranchState }
   | { ok: false; message: string };
 
-function lookupOpenReleasePr(branch: string): ReleasePr | null {
+type PrLookup = { ok: true; pr: ReleasePr | null } | { ok: false };
+
+/** A failed or malformed `gh` answer is `ok: false` (unknown), never "no pull request". */
+function lookupOpenReleasePr(branch: string): PrLookup {
   const { stdout, status } = run("gh", [
     "pr", "list", "--head", branch, "--state", "open", "--json", "number,baseRefName", "--limit", "1",
   ]);
-  if (status !== 0) return null;
+  if (status !== 0) return { ok: false };
   try {
     const rows = JSON.parse(stdout) as { number: number; baseRefName: string }[];
-    return rows.length > 0 ? { number: rows[0].number, base: rows[0].baseRefName } : null;
+    if (!Array.isArray(rows)) return { ok: false };
+    return { ok: true, pr: rows.length > 0 ? { number: rows[0].number, base: rows[0].baseRefName } : null };
   } catch {
-    return null;
+    return { ok: false };
   }
 }
 
@@ -1596,8 +1600,8 @@ function revOf(ref: string): string | null {
 
 /**
  * Read-only look at `release/<version>`: local, remote (fetched so the tip can be
- * compared) and the open pull request. A failed `gh` leaves the pull request
- * unknown; a failed remote probe refuses, since "could not ask" is not "absent".
+ * compared) and the open pull request. A failed `gh` marks the pull request
+ * unknown (`prUnknown`), which `--resume` refuses; a failed remote probe refuses, since "could not ask" is not "absent".
  */
 export function inspectReleaseBranch(version: string): ReleaseBranchInspection {
   const branch = `release/${version}`;
@@ -1612,8 +1616,11 @@ export function inspectReleaseBranch(version: string): ReleaseBranchInspection {
     }
     if (local) diverged = revOf(`refs/heads/${branch}`) !== revOf(`refs/remotes/origin/${branch}`);
   }
-  const pr = local || probe.exists ? lookupOpenReleasePr(branch) : null;
-  return { ok: true, state: { local, remote: probe.exists, diverged, pr } };
+  const lookup: PrLookup = local || probe.exists ? lookupOpenReleasePr(branch) : { ok: true, pr: null };
+  return {
+    ok: true,
+    state: { local, remote: probe.exists, diverged, pr: lookup.ok ? lookup.pr : null, prUnknown: !lookup.ok },
+  };
 }
 
 /** `CHANGELOG.md` as committed at `ref`; `null` when absent, like `readChangelog`. */
@@ -1635,6 +1642,40 @@ export function verifyReleasePublished(version: string, trunk: string): void {
         "Check the remote before retrying.",
     );
   }
+}
+
+const PR_MERGED_ATTEMPTS = 5;
+const PR_MERGED_DELAY_MS = 2000;
+
+function pauseMs(ms: number): void {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+}
+
+/**
+ * Throws unless GitHub reports pull request `number` as MERGED. GitHub marks it
+ * merged a moment after the push, so the state is polled a few times.
+ */
+export function verifyReleasePrMerged(number: number, attempts = PR_MERGED_ATTEMPTS, delayMs = PR_MERGED_DELAY_MS): void {
+  let last = "unknown";
+  for (let i = 0; i < attempts; i++) {
+    if (i > 0) pauseMs(delayMs);
+    const { stdout, status, stderr } = run("gh", ["pr", "view", String(number), "--json", "state"]);
+    if (status !== 0) {
+      last = `lookup failed: ${stderr.trim()}`;
+      continue;
+    }
+    try {
+      last = (JSON.parse(stdout) as { state?: string }).state ?? "unknown";
+    } catch {
+      last = "unreadable answer from gh";
+      continue;
+    }
+    if (last === "MERGED") return;
+  }
+  throw new Error(
+    `The refs are on origin, but pull request #${String(number)} is not reported as merged (${last}). ` +
+      "The release is not confirmed complete; check the pull request before telling anyone it is done.",
+  );
 }
 
 /** The release pull request in any state, for the closing report. Best effort. */

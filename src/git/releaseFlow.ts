@@ -119,6 +119,8 @@ export interface ResumePlan {
   /** The ref to merge: `release/<version>`, or `origin/release/<version>` with no local copy. */
   mergeRef: string;
   deleteLocal: boolean;
+  /** The open release pull request, which must read as merged once the push is done; `null` if there is none. */
+  prNumber: number | null;
 }
 
 export interface ReleasePr {
@@ -133,6 +135,8 @@ export interface ReleaseBranchState {
   /** Both copies exist and point at different commits. */
   diverged: boolean;
   pr: ReleasePr | null;
+  /** The pull-request lookup failed or returned bad data, so `pr: null` does not mean "none". */
+  prUnknown?: boolean;
 }
 
 export type ReleaseBranchDecision =
@@ -189,6 +193,14 @@ export function decideReleaseBranch(
         `Reconcile them first (git checkout ${branch} && git pull --ff-only, or push your commits), then re-run.`,
     };
   }
+  if (state.prUnknown === true) {
+    return {
+      ok: false,
+      message:
+        `Could not read the pull-request state of ${branch} (is gh installed and authenticated?). ` +
+        "Nothing was changed.\nFix that and re-run: the target of the release pull request must be checked before it is finished.",
+    };
+  }
   if (state.pr !== null && state.pr.base !== trunk) {
     return {
       ok: false,
@@ -200,7 +212,11 @@ export function decideReleaseBranch(
   }
   return {
     ok: true,
-    resume: { mergeRef: state.local ? branch : `origin/${branch}`, deleteLocal: state.local },
+    resume: {
+      mergeRef: state.local ? branch : `origin/${branch}`,
+      deleteLocal: state.local,
+      prNumber: state.pr === null ? null : state.pr.number,
+    },
   };
 }
 

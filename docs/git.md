@@ -482,9 +482,11 @@ command, in `--dry-run` too.
   local branch is deleted only when it exists. The remote branch is kept, and GitHub closes the pull request when the
   trunk push contains its commits. `CHANGELOG.md` is read from the release branch.
 - `--resume` is refused when the branch does not exist, when the local and remote branch point at different commits,
-  when the open pull request targets a branch other than the resolved trunk, and in the trunk flow.
+  when the open pull request targets a branch other than the resolved trunk, when the pull-request state cannot be
+  read (for example `gh` is missing or not authenticated), and in the trunk flow.
 - After the push, the command checks with `git ls-remote` that `origin` has the trunk at the release commit and the
-  tag, and prints the state of the pull request.
+  tag. It then polls GitHub for a few seconds until the release pull request is `MERGED`. When a check fails, or the
+  pull request is still open, the command exits `1` and does not print the success message.
 
 To finish a release that has a pull request: run from `develop` with a clean tree, preview with
 `automata git publish-release <version> --resume --dry-run`, then run it without `--dry-run`.
