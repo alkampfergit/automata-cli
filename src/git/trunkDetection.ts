@@ -8,7 +8,7 @@
  */
 
 /** How a trunk name was arrived at, reported to the operator. */
-export type TrunkSource = "config" | "origin-head" | "ls-remote" | "probe";
+export type TrunkSource = "config" | "origin-head" | "ls-remote" | "probe" | "gitflow-convention";
 
 /**
  * Names probed against the remote when neither `origin/HEAD` nor the remote's
@@ -63,6 +63,8 @@ export function describeTrunkSource(source: TrunkSource, branch: string): string
       return "from the remote's advertised HEAD";
     case "probe":
       return `probed as origin/${branch}`;
+    case "gitflow-convention":
+      return `gitflow convention: origin/HEAD points to develop, the integration branch, so origin/${branch} is the trunk`;
   }
 }
 

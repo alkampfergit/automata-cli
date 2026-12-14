@@ -16,6 +16,11 @@ import {
   publishRelease,
   checkReleasePreconditions,
   resolveReleaseFlow,
+  resolveGitflowTrunk,
+  inspectReleaseBranch,
+  readChangelogFromRef,
+  verifyReleasePublished,
+  describeReleasePr,
   type PrCheck,
   type PrInfo,
   type SonarFailureSummary,
@@ -23,9 +28,9 @@ import {
   type SonarIssue,
   type SonarSecurityHotspot,
 } from "../git/gitService.js";
-import { describeTrunkSource, unresolvedTrunkMessage } from "../git/trunkDetection.js";
+import { describeTrunkSource, unresolvedTrunkMessage, type TrunkSource } from "../git/trunkDetection.js";
 import { resolveReleaseVersion } from "../git/releaseVersion.js";
-import { describeReleaseFlowSource } from "../git/releaseFlow.js";
+import { describeReleaseFlowSource, decideReleaseBranch, type ReleaseFlow, type ReleaseFlowSource, type ResumePlan } from "../git/releaseFlow.js";
 import { cleanBranchesCmd } from "./cleanBranches.js";
 import { checkChangelogSection, readChangelog } from "../git/changelogGate.js";
 
@@ -426,10 +431,76 @@ const finishFeatureCmd = new Command("finish-feature")
     }
   });
 
+/**
+ * Resolve the trunk branch and the flow before anything else reads or writes a
+ * ref: every remaining step needs them, and a repository that cannot answer
+ * should fail here, untouched. In gitflow `develop` is never the trunk unless
+ * configured. Exits 1 on any refusal.
+ */
+function resolveTrunkAndFlow(): {
+  trunkBranch: string;
+  trunkSource: TrunkSource;
+  releaseFlow: ReleaseFlow;
+  flowSource: ReleaseFlowSource;
+} {
+  const refuse = (message: string): never => {
+    process.stderr.write(`Error: ${message}\n`);
+    return process.exit(1);
+  };
+  const trunk = resolveTrunkBranch();
+  if (!trunk.ok) return refuse(unresolvedTrunkMessage(trunk.attempted));
+  const flow = resolveReleaseFlow();
+  if (!flow.ok) return refuse(flow.message);
+  const guarded = flow.flow === "gitflow" ? resolveGitflowTrunk(trunk) : trunk;
+  if (!guarded.ok) return refuse(guarded.message);
+  return { trunkBranch: guarded.branch, trunkSource: guarded.source, releaseFlow: flow.flow, flowSource: flow.source };
+}
+
+/** The roll lives on the release branch when one is being resumed. Exits 1 when it is missing. */
+function requireChangelogSection(version: string, resume: ResumePlan | null): void {
+  const text = resume === null ? readChangelog() : readChangelogFromRef(resume.mergeRef);
+  const changelog = checkChangelogSection(version, text);
+  if (!changelog.ok) {
+    process.stderr.write(`Error: ${changelog.message}\n`);
+    process.exit(1);
+  }
+}
+
+function reportPublished(version: string, resumed: boolean): void {
+  process.stdout.write(`Release ${version} published successfully.\n`);
+  const prState = resumed ? describeReleasePr(version) : null;
+  if (prState !== null) process.stdout.write(`${prState}\n`);
+}
+
+/**
+ * An existing release branch is refused unless `--resume`; decided before any
+ * state-changing command, in `--dry-run` too. Exits 1 on any refusal.
+ */
+function planReleaseBranch(
+  flow: ReleaseFlow,
+  version: string,
+  trunk: string,
+  resume: boolean,
+): ResumePlan | null {
+  const refuse = (message: string): never => {
+    process.stderr.write(`Error: ${message}\n`);
+    return process.exit(1);
+  };
+  if (flow !== "gitflow") {
+    if (resume) refuse("--resume applies to the gitflow release flow only.");
+    return null;
+  }
+  const inspected = inspectReleaseBranch(version);
+  if (!inspected.ok) return refuse(inspected.message);
+  const decision = decideReleaseBranch(version, trunk, inspected.state, resume);
+  return decision.ok ? decision.resume : refuse(decision.message);
+}
+
 const publishReleaseCmd = new Command("publish-release")
   .description("Execute the release sequence (GitFlow or trunk-based) and push to origin")
   .argument("[version]", "Release version in X.Y.Z format (auto-detected from the trunk tag if omitted)")
   .option("--dry-run", "Print git commands without executing them")
+  .option("--resume", "Finish a release whose release/<version> branch already exists (gitflow)")
   .addHelpText(
     "after",
     `
@@ -443,6 +514,11 @@ GitFlow sequence (run from develop):
   4. git checkout develop && git merge --no-ff release/<version>
   5. git branch -d release/<version>
   6. git push origin develop <trunk> <version>
+
+If release/<version> already exists (locally or on origin) the command refuses
+before changing anything. Add --resume to finish it: step 1 is skipped, the
+existing branch is merged, and origin is checked for the trunk and the tag after
+the push. In gitflow, 'develop' is never the trunk unless git.trunkBranch says so.
 
 Trunk sequence (run from <trunk>; it may be ahead of origin, not behind):
   1. git commit --allow-empty -m "chore(release): <version>"
@@ -462,26 +538,11 @@ version being released; the release is refused otherwise, in --dry-run too, and
 before any commit, branch, merge or tag is created. A repository with no
 CHANGELOG.md is not subject to the check.`,
   )
-  .action((version: string | undefined, options: { dryRun?: boolean }) => {
+  .action((version: string | undefined, options: { dryRun?: boolean; resume?: boolean }) => {
     const dryRun = options.dryRun ?? false;
 
-    // Resolve the trunk branch before anything else reads or writes a ref: every
-    // remaining step needs its name — including the trunk flow's branch check —
-    // and a repository that cannot answer should fail here, untouched.
-    const trunk = resolveTrunkBranch();
-    if (!trunk.ok) {
-      process.stderr.write(`Error: ${unresolvedTrunkMessage(trunk.attempted)}\n`);
-      process.exit(1);
-    }
-    const trunkBranch = trunk.branch;
+    const { trunkBranch, trunkSource, releaseFlow, flowSource } = resolveTrunkAndFlow();
     const trunkRef = `origin/${trunkBranch}`;
-
-    const flow = resolveReleaseFlow();
-    if (!flow.ok) {
-      process.stderr.write(`Error: ${flow.message}\n`);
-      process.exit(1);
-    }
-    const releaseFlow = flow.flow;
 
     // Preconditions: on the flow's branch, with a clean working tree.
     const preconditions = checkReleasePreconditions(releaseFlow === "gitflow" ? "develop" : trunkBranch);
@@ -490,8 +551,8 @@ CHANGELOG.md is not subject to the check.`,
       process.exit(1);
     }
 
-    process.stdout.write(`Trunk branch: ${trunkBranch} (${describeTrunkSource(trunk.source, trunkBranch)})\n`);
-    process.stdout.write(`Release flow: ${releaseFlow} (${describeReleaseFlowSource(flow.source)})\n`);
+    process.stdout.write(`Trunk branch: ${trunkBranch} (${describeTrunkSource(trunkSource, trunkBranch)})\n`);
+    process.stdout.write(`Release flow: ${releaseFlow} (${describeReleaseFlowSource(flowSource)})\n`);
 
     // Read-only, so it runs under --dry-run as well: without it the version
     // would be inferred from whatever tags this clone happens to have.
@@ -522,11 +583,9 @@ CHANGELOG.md is not subject to the check.`,
     // runs under --dry-run too, and placed before the first ref is written: a
     // refusal has to predate the tag, because once the tag is pushed the only
     // remedies left are moving it or burning the version (see issue #80).
-    const changelog = checkChangelogSection(resolvedVersion, readChangelog());
-    if (!changelog.ok) {
-      process.stderr.write(`Error: ${changelog.message}\n`);
-      process.exit(1);
-    }
+    const resumePlan = planReleaseBranch(releaseFlow, resolvedVersion, trunkBranch, options.resume ?? false);
+
+    requireChangelogSection(resolvedVersion, resumePlan);
 
     // Precondition: a local trunk must not be behind the remote. Refused rather
     // than fast-forwarded, because that branch may carry work this command knows
@@ -547,15 +606,14 @@ CHANGELOG.md is not subject to the check.`,
     }
 
     try {
-      publishRelease(resolvedVersion, dryRun, trunkBranch, releaseFlow);
+      publishRelease(resolvedVersion, dryRun, trunkBranch, releaseFlow, resumePlan);
+      if (!dryRun && resumePlan !== null) verifyReleasePublished(resolvedVersion, trunkBranch);
     } catch (err) {
       process.stderr.write(`Error: ${(err as Error).message}\n`);
       process.exit(1);
     }
 
-    if (!dryRun) {
-      process.stdout.write(`Release ${resolvedVersion} published successfully.\n`);
-    }
+    if (!dryRun) reportPublished(resolvedVersion, resumePlan !== null);
   });
 
 export const gitCommand = new Command("git")

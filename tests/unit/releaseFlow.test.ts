@@ -1,4 +1,5 @@
 import { describe, it, expect } from "vitest";
+import { decideReleaseBranch, pickGitflowTrunk } from "../../src/git/releaseFlow.js";
 import {
   RELEASE_FLOWS,
   describeReleaseFlowSource,
@@ -79,5 +80,87 @@ describe("planRelease", () => {
 
   it("trunk: the plan does not depend on whether the trunk is local", () => {
     expect(planRelease("trunk", "2.0.0", "master", false)).toEqual(planRelease("trunk", "2.0.0", "master", true));
+  });
+});
+
+describe("planRelease: resume", () => {
+  it("never creates the branch and merges the remote copy when there is no local one", () => {
+    const d = planRelease("gitflow", "1.3.0", "master", true, {
+      mergeRef: "origin/release/1.3.0",
+      deleteLocal: false,
+    }).map((s) => s.desc);
+    expect(d).toEqual([
+      "git checkout master",
+      "git merge --no-ff origin/release/1.3.0",
+      "git tag 1.3.0",
+      "git checkout develop",
+      "git merge --no-ff origin/release/1.3.0",
+      "git push origin develop master 1.3.0",
+    ]);
+  });
+
+  it("deletes the local branch only when one exists", () => {
+    const d = planRelease("gitflow", "1.3.0", "master", true, { mergeRef: "release/1.3.0", deleteLocal: true });
+    expect(d.map((s) => s.desc)).toContain("git branch -d release/1.3.0");
+    expect(d.map((s) => s.desc)).not.toContain("git checkout -b release/1.3.0");
+  });
+});
+
+describe("pickGitflowTrunk", () => {
+  it("keeps a configured develop and any non-develop trunk", () => {
+    expect(pickGitflowTrunk({ branch: "develop", source: "config" }, [])).toMatchObject({ ok: true, branch: "develop" });
+    expect(pickGitflowTrunk({ branch: "main", source: "origin-head" }, [])).toMatchObject({ ok: true, branch: "main" });
+  });
+
+  it("replaces a detected develop with the single conventional trunk", () => {
+    expect(pickGitflowTrunk({ branch: "develop", source: "origin-head" }, ["master"])).toEqual({
+      ok: true,
+      branch: "master",
+      source: "gitflow-convention",
+    });
+  });
+
+  it("refuses when none or both conventional trunks exist", () => {
+    for (const present of [[], ["main", "master"]]) {
+      const r = pickGitflowTrunk({ branch: "develop", source: "ls-remote" }, present);
+      expect(r.ok).toBe(false);
+    }
+  });
+});
+
+describe("decideReleaseBranch", () => {
+  const none = { local: false, remote: false, diverged: false, pr: null };
+
+  it("plans a fresh release when nothing exists", () => {
+    expect(decideReleaseBranch("1.3.0", "master", none, false)).toEqual({ ok: true, resume: null });
+  });
+
+  it("refuses an existing branch without resume and keeps the branch", () => {
+    const r = decideReleaseBranch("1.3.0", "master", { ...none, remote: true, pr: { number: 115, base: "master" } }, false);
+    expect(r.ok).toBe(false);
+    if (!r.ok) {
+      expect(r.message).toContain("#115");
+      expect(r.message).toContain("--resume");
+      expect(r.message).toContain("Do not delete");
+    }
+  });
+
+  it("resumes from the local branch, or the remote one when there is no local copy", () => {
+    expect(decideReleaseBranch("1.3.0", "master", { ...none, local: true, remote: true }, true)).toEqual({
+      ok: true,
+      resume: { mergeRef: "release/1.3.0", deleteLocal: true },
+    });
+    expect(decideReleaseBranch("1.3.0", "master", { ...none, remote: true }, true)).toEqual({
+      ok: true,
+      resume: { mergeRef: "origin/release/1.3.0", deleteLocal: false },
+    });
+  });
+
+  it("refuses resume with no branch, diverged copies or a PR aimed elsewhere", () => {
+    expect(decideReleaseBranch("1.3.0", "master", none, true).ok).toBe(false);
+    expect(decideReleaseBranch("1.3.0", "master", { ...none, local: true, remote: true, diverged: true }, true).ok).toBe(false);
+    expect(
+      decideReleaseBranch("1.3.0", "master", { ...none, remote: true, pr: { number: 1, base: "develop" } }, true).ok,
+    ).toBe(false);
   });
 });

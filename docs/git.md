@@ -339,6 +339,7 @@ CLI — only `git` is needed.
 automata git publish-release            # auto-detect version from the trunk tag
 automata git publish-release 2.0.0      # explicit version
 automata git publish-release --dry-run  # preview commands without executing
+automata git publish-release 2.0.0 --resume  # finish a release whose release/2.0.0 branch already exists
 ```
 
 ### The trunk branch is detected, not assumed
@@ -359,6 +360,12 @@ Trunk branch: main (from origin/HEAD)
 ```
 
 If none of the four answers, the command exits `1` listing every candidate it tried, before touching the repository.
+
+In the `gitflow` flow, `develop` is the integration branch, so it is **never** used as the release trunk by
+detection. If `origin/HEAD` (or the remote HEAD) points to `develop`, the command uses the one of `main` / `master`
+that exists on `origin` and prints `(gitflow convention: ...)` as the source. If neither or both exist, it exits `1`
+before any change and asks for `automata config set git-trunk-branch <branch>`. A configured `git.trunkBranch` is
+always used as it is.
 
 ### The release flow is detected, not assumed
 
@@ -444,6 +451,7 @@ moves the detection to before the tag exists.
 | Flag | Description |
 |---|---|
 | `--dry-run` | Print each git command that would be executed without running them |
+| `--resume` | Finish a gitflow release whose `release/<version>` branch already exists |
 
 ### Release sequence — gitflow
 
@@ -460,6 +468,26 @@ The command executes these git operations in order:
 6. `git merge --no-ff release/<version>` — merge release back into develop
 7. `git branch -d release/<version>` — delete the local release branch
 8. `git push origin develop <trunk> <version>` — push all refs
+
+### When `release/<version>` already exists
+
+In the gitflow flow the command looks for `release/<version>` locally and on `origin`, and for an open pull request
+from it (through `gh`; when `gh` fails the pull request is just not named). This happens before any state-changing
+command, in `--dry-run` too.
+
+- **Without `--resume`** the command exits `1`, says where the branch exists, names the open pull request, and changes
+  nothing. It never runs `git checkout -b release/<version>` over an existing branch and never deletes it.
+- **With `--resume`** the prepared release is finished. Step 1 is skipped. The existing branch is merged into the
+  trunk (`origin/release/<version>` when there is no local copy), tagged, merged back into `develop`, and pushed. The
+  local branch is deleted only when it exists. The remote branch is kept, and GitHub closes the pull request when the
+  trunk push contains its commits. `CHANGELOG.md` is read from the release branch.
+- `--resume` is refused when the branch does not exist, when the local and remote branch point at different commits,
+  when the open pull request targets a branch other than the resolved trunk, and in the trunk flow.
+- After the push, the command checks with `git ls-remote` that `origin` has the trunk at the release commit and the
+  tag, and prints the state of the pull request.
+
+To finish a release that has a pull request: run from `develop` with a clean tree, preview with
+`automata git publish-release <version> --resume --dry-run`, then run it without `--dry-run`.
 
 ### Release sequence — trunk
 
