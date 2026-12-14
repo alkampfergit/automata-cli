@@ -10,6 +10,17 @@ see [docs/maintenance.md](docs/maintenance.md#changelog) for how to keep this fi
 
 ## [Unreleased]
 
+## [0.17.0] - 2026-12-14
+
+### Fixed
+
+- Update `ws` to 8.23.2 to address production dependency security advisories. The full and production npm audits report
+  no vulnerabilities.
+
+### Changed
+
+- Refresh `cross-spawn`, `minimatch`, ESLint, SonarJS, and TypeScript-ESLint dependencies.
+
 ## [0.16.0] - 2026-12-14
 
 ### Added
