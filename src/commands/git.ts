@@ -20,6 +20,7 @@ import {
   inspectReleaseBranch,
   readChangelogFromRef,
   verifyReleasePublished,
+  verifyReleasePrMerged,
   describeReleasePr,
   type PrCheck,
   type PrInfo,
@@ -607,7 +608,10 @@ CHANGELOG.md is not subject to the check.`,
 
     try {
       publishRelease(resolvedVersion, dryRun, trunkBranch, releaseFlow, resumePlan);
-      if (!dryRun && resumePlan !== null) verifyReleasePublished(resolvedVersion, trunkBranch);
+      if (!dryRun && resumePlan !== null) {
+        verifyReleasePublished(resolvedVersion, trunkBranch);
+        if (resumePlan.prNumber !== null) verifyReleasePrMerged(resumePlan.prNumber);
+      }
     } catch (err) {
       process.stderr.write(`Error: ${(err as Error).message}\n`);
       process.exit(1);

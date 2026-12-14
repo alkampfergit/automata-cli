@@ -2724,6 +2724,7 @@ describe("git publish-release command: existing release branch and gitflow trunk
   it("--resume prints a plan that merges the remote branch and never creates it", async () => {
     mockSpawnSync.mockImplementation((_c?: string, args?: string[]) => {
       if (args === undefined) return ok("");
+      if (_c === "gh") return ok("[]");
       if (args[0] === "ls-remote" && args.at(-1) === "refs/heads/release/1.3.0") return ok("abc\trefs/heads/release/1.3.0\n");
       return { ...publishDefaultsForTest()[classifyGitCall(args)] };
     });
@@ -2759,6 +2760,40 @@ describe("git publish-release command: existing release branch and gitflow trunk
     expect(out.stderr).toContain("targets 'main'");
     expect(mutators()).toEqual([]);
   });
+
+  it("--resume refuses when the pull-request state cannot be read", async () => {
+    mockSpawnSync.mockImplementation((cmd?: string, args?: string[]) => {
+      if (args === undefined) return ok("");
+      if (cmd === "gh") return fail("gh: not logged in");
+      if (args[0] === "ls-remote" && args.at(-1) === "refs/heads/release/1.3.0") return ok("abc\trefs/heads/release/1.3.0\n");
+      return { ...publishDefaultsForTest()[classifyGitCall(args)] };
+    });
+
+    await expect(run("--dry-run", "--resume")).rejects.toThrow("process.exit(1)");
+
+    expect(out.stderr).toContain("pull-request state");
+    expect(mutators()).toEqual([]);
+  });
+
+  it("--resume does not report success while the release pull request is still open", async () => {
+    mockSpawnSync.mockImplementation((cmd?: string, args?: string[]) => {
+      if (args === undefined) return ok("");
+      if (cmd === "gh") {
+        return args[1] === "view" ? ok('{"state":"OPEN"}') : ok('[{"number":115,"baseRefName":"master"}]');
+      }
+      if (args[0] === "ls-remote" && args.at(-1) === "refs/heads/release/1.3.0") return ok("abc\trefs/heads/release/1.3.0\n");
+      if (args[0] === "ls-remote" && args.includes("refs/tags/1.3.0")) {
+        return ok("aaa\trefs/heads/master\naaa\trefs/tags/1.3.0\n");
+      }
+      if (args[0] === "rev-parse" && args.at(-1) === "refs/heads/master") return ok("aaa\n");
+      return { ...publishDefaultsForTest()[classifyGitCall(args)] };
+    });
+
+    await expect(run("--resume")).rejects.toThrow("process.exit(1)");
+
+    expect(out.stderr).toContain("#115");
+    expect(out.stdout).not.toContain("published successfully");
+  }, 30_000);
 
   it("--resume is refused in the trunk flow", async () => {
     stubPublish({ "develop-probe": fail("", 2), "current-branch": ok("master\n") });

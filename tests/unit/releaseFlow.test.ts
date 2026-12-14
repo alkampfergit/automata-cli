@@ -100,7 +100,7 @@ describe("planRelease: resume", () => {
   });
 
   it("deletes the local branch only when one exists", () => {
-    const d = planRelease("gitflow", "1.3.0", "master", true, { mergeRef: "release/1.3.0", deleteLocal: true });
+    const d = planRelease("gitflow", "1.3.0", "master", true, { mergeRef: "release/1.3.0", deleteLocal: true, prNumber: null });
     expect(d.map((s) => s.desc)).toContain("git branch -d release/1.3.0");
     expect(d.map((s) => s.desc)).not.toContain("git checkout -b release/1.3.0");
   });
@@ -148,12 +148,25 @@ describe("decideReleaseBranch", () => {
   it("resumes from the local branch, or the remote one when there is no local copy", () => {
     expect(decideReleaseBranch("1.3.0", "master", { ...none, local: true, remote: true }, true)).toEqual({
       ok: true,
-      resume: { mergeRef: "release/1.3.0", deleteLocal: true },
+      resume: { mergeRef: "release/1.3.0", deleteLocal: true, prNumber: null },
     });
     expect(decideReleaseBranch("1.3.0", "master", { ...none, remote: true }, true)).toEqual({
       ok: true,
-      resume: { mergeRef: "origin/release/1.3.0", deleteLocal: false },
+      resume: { mergeRef: "origin/release/1.3.0", deleteLocal: false, prNumber: null },
     });
+  });
+
+  it("refuses resume when the pull-request state is unknown, but not the default refusal", () => {
+    const r = decideReleaseBranch("1.3.0", "master", { ...none, remote: true, prUnknown: true }, true);
+    expect(r.ok).toBe(false);
+    if (!r.ok) expect(r.message).toContain("pull-request state");
+    expect(decideReleaseBranch("1.3.0", "master", { ...none, remote: true, prUnknown: true }, false).ok).toBe(false);
+  });
+
+  it("carries the open pull request number into the resume plan", () => {
+    expect(
+      decideReleaseBranch("1.3.0", "master", { ...none, remote: true, pr: { number: 115, base: "master" } }, true),
+    ).toEqual({ ok: true, resume: { mergeRef: "origin/release/1.3.0", deleteLocal: false, prNumber: 115 } });
   });
 
   it("refuses resume with no branch, diverged copies or a PR aimed elsewhere", () => {

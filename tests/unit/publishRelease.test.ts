@@ -474,3 +474,91 @@ describe("gitService.publishRelease — trunk flow", () => {
     writeSpy.mockRestore();
   });
 });
+
+describe("gitService.verifyReleasePublished", () => {
+  beforeEach(() => mockSpawnSync.mockReset());
+  afterEach(() => vi.resetModules());
+
+  const remote = (stdout: string, status = 0) => (args?: string[]) =>
+    args?.[0] === "ls-remote"
+      ? { stdout, stderr: "boom", status }
+      : { stdout: "aaa\n", stderr: "", status: 0 }; // rev-parse of the local trunk
+
+  it("passes when origin has the trunk tip and the tag", async () => {
+    mockSpawnSync.mockImplementation((_c?: string, a?: string[]) =>
+      remote("aaa\trefs/heads/master\nbbb\trefs/tags/1.3.0\n")(a));
+    const { verifyReleasePublished } = await import("../../src/git/gitService.js");
+    expect(() => verifyReleasePublished("1.3.0", "master")).not.toThrow();
+  });
+
+  it("throws when the tag is missing on origin", async () => {
+    mockSpawnSync.mockImplementation((_c?: string, a?: string[]) => remote("aaa\trefs/heads/master\n")(a));
+    const { verifyReleasePublished } = await import("../../src/git/gitService.js");
+    expect(() => verifyReleasePublished("1.3.0", "master")).toThrow("does not show");
+  });
+
+  it("throws when the remote trunk tip differs from the local one", async () => {
+    mockSpawnSync.mockImplementation((_c?: string, a?: string[]) =>
+      remote("zzz\trefs/heads/master\nbbb\trefs/tags/1.3.0\n")(a));
+    const { verifyReleasePublished } = await import("../../src/git/gitService.js");
+    expect(() => verifyReleasePublished("1.3.0", "master")).toThrow("does not show");
+  });
+
+  it("throws when the remote query fails", async () => {
+    mockSpawnSync.mockImplementation((_c?: string, a?: string[]) => remote("", 128)(a));
+    const { verifyReleasePublished } = await import("../../src/git/gitService.js");
+    expect(() => verifyReleasePublished("1.3.0", "master")).toThrow("Could not verify");
+  });
+});
+
+describe("gitService.verifyReleasePrMerged", () => {
+  beforeEach(() => mockSpawnSync.mockReset());
+  afterEach(() => vi.resetModules());
+
+  it("passes once the pull request is MERGED", async () => {
+    mockSpawnSync.mockReturnValue({ stdout: '{"state":"MERGED"}', stderr: "", status: 0 });
+    const { verifyReleasePrMerged } = await import("../../src/git/gitService.js");
+    expect(() => verifyReleasePrMerged(115, 2, 0)).not.toThrow();
+  });
+
+  it("polls again after an OPEN answer", async () => {
+    mockSpawnSync
+      .mockReturnValueOnce({ stdout: '{"state":"OPEN"}', stderr: "", status: 0 })
+      .mockReturnValueOnce({ stdout: '{"state":"MERGED"}', stderr: "", status: 0 });
+    const { verifyReleasePrMerged } = await import("../../src/git/gitService.js");
+    expect(() => verifyReleasePrMerged(115, 3, 0)).not.toThrow();
+  });
+
+  it("throws while the pull request stays OPEN", async () => {
+    mockSpawnSync.mockReturnValue({ stdout: '{"state":"OPEN"}', stderr: "", status: 0 });
+    const { verifyReleasePrMerged } = await import("../../src/git/gitService.js");
+    expect(() => verifyReleasePrMerged(115, 2, 0)).toThrow("#115");
+  });
+
+  it("throws when gh fails", async () => {
+    mockSpawnSync.mockReturnValue({ stdout: "", stderr: "auth", status: 1 });
+    const { verifyReleasePrMerged } = await import("../../src/git/gitService.js");
+    expect(() => verifyReleasePrMerged(115, 2, 0)).toThrow("not reported as merged");
+  });
+});
+
+describe("gitService.inspectReleaseBranch", () => {
+  beforeEach(() => mockSpawnSync.mockReset());
+  afterEach(() => vi.resetModules());
+
+  it("marks the pull request unknown when gh fails", async () => {
+    mockSpawnSync.mockImplementation((cmd?: string) =>
+      cmd === "gh" ? { stdout: "", stderr: "auth", status: 1 } : { stdout: "abc\trefs/heads/release/1.3.0\n", stderr: "", status: 0 });
+    const { inspectReleaseBranch } = await import("../../src/git/gitService.js");
+    const r = inspectReleaseBranch("1.3.0");
+    expect(r.ok && r.state.prUnknown).toBe(true);
+  });
+
+  it("marks the pull request unknown on malformed output", async () => {
+    mockSpawnSync.mockImplementation((cmd?: string) =>
+      cmd === "gh" ? { stdout: "not json", stderr: "", status: 0 } : { stdout: "abc\trefs/heads/release/1.3.0\n", stderr: "", status: 0 });
+    const { inspectReleaseBranch } = await import("../../src/git/gitService.js");
+    const r = inspectReleaseBranch("1.3.0");
+    expect(r.ok && r.state.prUnknown).toBe(true);
+  });
+});

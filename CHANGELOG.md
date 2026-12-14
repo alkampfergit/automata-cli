@@ -13,7 +13,8 @@ see [docs/maintenance.md](docs/maintenance.md#changelog) for how to keep this fi
 ### Added
 
 - `automata git publish-release --resume` finishes a gitflow release whose `release/<version>` branch already exists,
-  without creating or deleting the branch. It then checks that `origin` has the trunk and the tag.
+  without creating or deleting the branch. It then checks that `origin` has the trunk and the tag and that the release pull request is merged,
+  and refuses to resume when the pull-request state cannot be read.
 
 ### Changed
 
