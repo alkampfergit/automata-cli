@@ -65,6 +65,7 @@ export function planRelease(
   version: string,
   trunk: string,
   trunkIsLocal: boolean,
+  resume: ResumePlan | null = null,
 ): ReleaseStep[] {
   if (flow === "trunk") {
     const message = `chore(release): ${version}`;
@@ -86,17 +87,149 @@ export function planRelease(
         desc: `git checkout -b ${trunk} origin/${trunk}`,
       };
 
+  // A resumed release already has its branch: never create it, and merge from
+  // whichever copy exists. The local branch is deleted only when there is one.
+  const mergeRef = resume?.mergeRef ?? releaseBranch;
+  const create: ReleaseStep[] =
+    resume === null
+      ? [{ args: ["checkout", "-b", releaseBranch], desc: `git checkout -b ${releaseBranch}` }]
+      : [];
+  const deleteLocal: ReleaseStep[] =
+    resume === null || resume.deleteLocal
+      ? [{ args: ["branch", "-d", releaseBranch], desc: `git branch -d ${releaseBranch}` }]
+      : [];
+
   return [
-    { args: ["checkout", "-b", releaseBranch], desc: `git checkout -b ${releaseBranch}` },
+    ...create,
     checkoutTrunk,
-    { args: ["merge", "--no-ff", releaseBranch], desc: `git merge --no-ff ${releaseBranch}` },
+    { args: ["merge", "--no-ff", mergeRef], desc: `git merge --no-ff ${mergeRef}` },
     { args: ["tag", version], desc: `git tag ${version}` },
     { args: ["checkout", "develop"], desc: `git checkout develop` },
-    { args: ["merge", "--no-ff", releaseBranch], desc: `git merge --no-ff ${releaseBranch}` },
-    { args: ["branch", "-d", releaseBranch], desc: `git branch -d ${releaseBranch}` },
+    { args: ["merge", "--no-ff", mergeRef], desc: `git merge --no-ff ${mergeRef}` },
+    ...deleteLocal,
     {
       args: ["push", "origin", "develop", trunk, version],
       desc: `git push origin develop ${trunk} ${version}`,
     },
   ];
+}
+
+/** Set when an already-prepared release branch is finished instead of created. */
+export interface ResumePlan {
+  /** The ref to merge: `release/<version>`, or `origin/release/<version>` with no local copy. */
+  mergeRef: string;
+  deleteLocal: boolean;
+}
+
+export interface ReleasePr {
+  number: number;
+  base: string;
+}
+
+/** What exists for `release/<version>`. `pr` is the open pull request, `null` if none or unknown. */
+export interface ReleaseBranchState {
+  local: boolean;
+  remote: boolean;
+  /** Both copies exist and point at different commits. */
+  diverged: boolean;
+  pr: ReleasePr | null;
+}
+
+export type ReleaseBranchDecision =
+  | { ok: true; resume: ResumePlan | null }
+  | { ok: false; message: string };
+
+/**
+ * Decide what an existing `release/<version>` means for this run.
+ *
+ * It refuses by default so a plan never collides with the branch or quietly
+ * merges work nobody asked to finish; `--resume` is the explicit way through.
+ * Every refusal happens before a state-changing command and says the branch and
+ * its pull request were left alone.
+ */
+export function decideReleaseBranch(
+  version: string,
+  trunk: string,
+  state: ReleaseBranchState,
+  resume: boolean,
+): ReleaseBranchDecision {
+  const branch = `release/${version}`;
+  const exists = state.local || state.remote;
+  if (!exists) {
+    if (resume) {
+      return {
+        ok: false,
+        message:
+          `Nothing to resume: ${branch} exists neither locally nor on origin. ` +
+          "Run publish-release again without --resume to create it.",
+      };
+    }
+    return { ok: true, resume: null };
+  }
+
+  const where = [state.local ? "locally" : null, state.remote ? "on origin" : null]
+    .filter((part) => part !== null)
+    .join(" and ");
+  const pr = state.pr === null ? "" : ` Open pull request #${String(state.pr.number)} targets '${state.pr.base}'.`;
+
+  if (!resume) {
+    return {
+      ok: false,
+      message:
+        `${branch} already exists ${where}.${pr} Nothing was changed.\n` +
+        `To finish that release, run: automata git publish-release ${version} --resume ` +
+        "(add --dry-run to preview). Do not delete the branch: it holds the prepared release.",
+    };
+  }
+  if (state.diverged) {
+    return {
+      ok: false,
+      message:
+        `${branch} differs between the local branch and origin. Nothing was changed.\n` +
+        `Reconcile them first (git checkout ${branch} && git pull --ff-only, or push your commits), then re-run.`,
+    };
+  }
+  if (state.pr !== null && state.pr.base !== trunk) {
+    return {
+      ok: false,
+      message:
+        `Open pull request #${String(state.pr.number)} for ${branch} targets '${state.pr.base}', ` +
+        `but the resolved trunk is '${trunk}'. Nothing was changed.\n` +
+        `Set the trunk explicitly with: automata config set git-trunk-branch ${state.pr.base}`,
+    };
+  }
+  return {
+    ok: true,
+    resume: { mergeRef: state.local ? branch : `origin/${branch}`, deleteLocal: state.local },
+  };
+}
+
+export type GitflowTrunkDecision =
+  | { ok: true; branch: string; source: "config" | "origin-head" | "ls-remote" | "probe" | "gitflow-convention" }
+  | { ok: false; message: string };
+
+/**
+ * `develop` is the integration branch in gitflow, so it cannot also be the
+ * release trunk. When detection says it is (typically `origin/HEAD`), fall back
+ * to the one of `main`/`master` that origin has; with none or both, refuse. An
+ * explicit `git.trunkBranch` is the operator's decision and is kept as it is.
+ */
+export function pickGitflowTrunk(
+  detected: { branch: string; source: "config" | "origin-head" | "ls-remote" | "probe" },
+  candidatesOnOrigin: readonly string[],
+): GitflowTrunkDecision {
+  if (detected.source === "config" || detected.branch !== "develop") {
+    return { ok: true, branch: detected.branch, source: detected.source };
+  }
+  if (candidatesOnOrigin.length === 1) {
+    return { ok: true, branch: candidatesOnOrigin[0], source: "gitflow-convention" };
+  }
+  const found = candidatesOnOrigin.length === 0 ? "none of main or master exists" : "both main and master exist";
+  return {
+    ok: false,
+    message:
+      `The release trunk is ambiguous: origin/HEAD points to 'develop', which is the integration branch of the ` +
+      `gitflow release flow, and ${found} on origin. Nothing was changed.\n` +
+      "Set it explicitly with: automata config set git-trunk-branch <branch>",
+  };
 }
