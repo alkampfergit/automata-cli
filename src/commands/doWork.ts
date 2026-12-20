@@ -539,7 +539,9 @@ function resolveItemExecution(
   const trigger = triggeringMessage(item);
   return resolveExecution({
     directive:
-      trigger === null ? { tool: undefined, model: undefined } : parseRunDirective(trigger.body),
+      trigger === null
+        ? { tool: undefined, model: undefined, effort: undefined }
+        : parseRunDirective(trigger.body),
     withOption: settings.withOption,
     modelOption: settings.modelOption,
     configExecutor: settings.configExecutor,

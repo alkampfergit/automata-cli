@@ -3,11 +3,11 @@ import type { RawMessage } from "./conversation.js";
 import type { WorkItem } from "./workDetection.js";
 
 /**
- * Letting the newest authorized message pick the executor and the model for the
- * turn it triggers.
+ * Letting the newest authorized message pick the executor, the model and the
+ * reasoning effort for the turn it triggers.
  *
  * Pure by design, like `conversation.ts` and `workDetection.ts`: which message
- * counts, and which of four possible sources wins, are cheap rules to get subtly
+ * counts, and which of the possible sources wins, are cheap rules to get subtly
  * wrong and expensive to notice on an unattended loop. Keeping them free of I/O
  * makes them exhaustively testable without a `gh` binary or a spawned executor.
  *
@@ -24,6 +24,8 @@ export interface RunDirective {
   tool: string | undefined;
   /** The `model:` value, original case. Never validated: see `resolveExecution`. */
   model: string | undefined;
+  /** The `effort:` value, original case. Never validated, like `model`. */
+  effort: string | undefined;
 }
 
 /** Where an effective value came from, for the summary and for `--json`. */
@@ -36,13 +38,10 @@ export interface ResolvedExecution {
   model: string | undefined;
   /** "none" when there is no model override and the executor picks its own. */
   modelSource: ExecutionSource | "none";
-  /**
-   * The reasoning effort level. No `effort:` directive exists — the message can
-   * only steer it indirectly, by switching executor onto a different default.
-   */
+  /** The reasoning effort level. */
   effort: string | undefined;
   /** "none" when there is no effort override and the executor picks its own. */
-  effortSource: Exclude<ExecutionSource, "message" | "default"> | "none";
+  effortSource: Exclude<ExecutionSource, "default"> | "none";
 }
 
 export type ResolveExecutionResult =
@@ -76,6 +75,8 @@ export interface ResolveExecutionInput {
 const TOOL_PATTERN = /(?<![a-z0-9_:-])tool:([a-z0-9._-]+)/gi;
 /** `/`, `+` and `@` too, for vendor-prefixed and dated model identifiers. */
 const MODEL_PATTERN = /(?<![a-z0-9_:-])model:([a-z0-9._/+@-]+)/gi;
+/** Level names are plain words, so the class stays narrow. */
+const EFFORT_PATTERN = /(?<![a-z0-9_:-])effort:([a-z0-9._-]+)/gi;
 
 /** The last match of a global pattern, or undefined when it never matched. */
 function lastCapture(body: string, pattern: RegExp): string | undefined {
@@ -86,7 +87,7 @@ function lastCapture(body: string, pattern: RegExp): string | undefined {
 }
 
 /**
- * Read `tool:` / `model:` out of one message body.
+ * Read `tool:` / `model:` / `effort:` out of one message body.
  *
  * Matched anywhere, not line-anchored: the request was "contains". The last
  * occurrence of each key wins, so someone who restates a value later in the same
@@ -97,6 +98,7 @@ export function parseRunDirective(body: string): RunDirective {
   return {
     tool: tool === undefined ? undefined : tool.toLowerCase(),
     model: lastCapture(body, MODEL_PATTERN),
+    effort: lastCapture(body, EFFORT_PATTERN),
   };
 }
 
@@ -195,10 +197,11 @@ function resolvePerExecutor(
  * Apply the precedence chain: message directive, then the command line, then
  * `doWork`, then the built-in default.
  *
- * Only the executor and the model can be named in a message. The reasoning
- * effort follows along: it is keyed per executor, so switching executor from a
- * message must re-pick it exactly the way the model is re-picked, otherwise a
- * `tool:codex` on a Claude-defaulted config would hand Codex a Claude level.
+ * The executor, the model and the effort can all be named in a message. An
+ * effort that the message does not name is keyed per executor, so switching
+ * executor from a message must re-pick it exactly the way the model is
+ * re-picked, otherwise a `tool:codex` on a Claude-defaulted config would hand
+ * Codex a Claude level.
  */
 export function resolveExecution(input: ResolveExecutionInput): ResolveExecutionResult {
   const { directive, withOption, modelOption, configExecutor, configModels } = input;
@@ -214,7 +217,11 @@ export function resolveExecution(input: ResolveExecutionInput): ResolveExecution
   const executorSource: ExecutionSource = directive.tool === undefined ? baselineSource : "message";
   const switched = directive.tool !== undefined && directive.tool !== baseline;
 
-  const effort = resolvePerExecutor(input.effortOption, input.configEfforts?.[executor], switched);
+  const messageEffort = trimmed(directive.effort);
+  const effort: { value: string | undefined; source: ResolvedExecution["effortSource"] } =
+    messageEffort === undefined
+      ? resolvePerExecutor(input.effortOption, input.configEfforts?.[executor], switched)
+      : { value: messageEffort, source: "message" };
   const common = {
     ok: true as const,
     executor,
@@ -239,7 +246,9 @@ export function describeExecution(execution: ResolvedExecution): string {
     execution.model === undefined ? " (no model override)" : ` · model ${execution.model}`;
   const effort = execution.effort === undefined ? "" : ` · effort ${execution.effort}`;
   const fromMessage =
-    execution.executorSource === "message" || execution.modelSource === "message"
+    execution.executorSource === "message" ||
+    execution.modelSource === "message" ||
+    execution.effortSource === "message"
       ? " — from the message"
       : "";
   return `${execution.executor}${model}${effort}${fromMessage}`;

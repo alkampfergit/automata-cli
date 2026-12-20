@@ -31,20 +31,32 @@ function message(
 
 describe("parseRunDirective", () => {
   it.each([
-    ["tool:codex", "codex", undefined],
-    ["TOOL:CODEX", "codex", undefined],
-    ["Tool:Claude", "claude", undefined],
-    ["use tool:codex please", "codex", undefined],
-    ["tool:claude and later tool:codex", "codex", undefined],
-    ["model:GPT-5-Codex", undefined, "GPT-5-Codex"],
-    ["tool:codex model:o3", "codex", "o3"],
-    ["model:a then model:b", undefined, "b"],
-    ["tool:codexx", "codexx", undefined],
-    ["", undefined, undefined],
-    ["no directive here", undefined, undefined],
-  ])("reads %j", (body, tool, model) => {
-    expect(parseRunDirective(body)).toEqual({ tool, model });
+    ["tool:codex", "codex", undefined, undefined],
+    ["TOOL:CODEX", "codex", undefined, undefined],
+    ["Tool:Claude", "claude", undefined, undefined],
+    ["use tool:codex please", "codex", undefined, undefined],
+    ["tool:claude and later tool:codex", "codex", undefined, undefined],
+    ["model:GPT-5-Codex", undefined, "GPT-5-Codex", undefined],
+    ["tool:codex model:o3", "codex", "o3", undefined],
+    ["model:a then model:b", undefined, "b", undefined],
+    ["tool:codexx", "codexx", undefined, undefined],
+    ["effort:high", undefined, undefined, "high"],
+    ["EFFORT:Max", undefined, undefined, "Max"],
+    ["effort:low then effort:xhigh", undefined, undefined, "xhigh"],
+    ["tool:claude model:opus effort:max", "claude", "opus", "max"],
+    ["effort: high", undefined, undefined, undefined],
+    ["", undefined, undefined, undefined],
+    ["no directive here", undefined, undefined, undefined],
+  ])("reads %j", (body, tool, model, effort) => {
+    expect(parseRunDirective(body)).toEqual({ tool, model, effort });
   });
+
+  it.each(["myeffort:high", "no-effort:high", "x:effort:high", "1effort:high"])(
+    "does not treat %j as an effort directive",
+    (body) => {
+      expect(parseRunDirective(body).effort).toBeUndefined();
+    },
+  );
 
   it.each(["mytool:codex", "no-tool:codex", "x:tool:codex", "1tool:codex", "_tool:codex"])(
     "does not treat %j as a directive",
@@ -95,7 +107,7 @@ describe("parseRunDirective", () => {
 
 function input(overrides: Partial<ResolveExecutionInput> = {}): ResolveExecutionInput {
   return {
-    directive: { tool: undefined, model: undefined },
+    directive: { tool: undefined, model: undefined, effort: undefined },
     defaultExecutor: "claude",
     ...overrides,
   };
@@ -129,13 +141,13 @@ describe("resolveExecution — the executor", () => {
   it("takes the message directive over --with", () => {
     expect(
       resolveExecution(
-        input({ directive: { tool: "codex", model: undefined }, withOption: "claude" }),
+        input({ directive: { tool: "codex", model: undefined, effort: undefined }, withOption: "claude" }),
       ),
     ).toMatchObject({ executor: "codex", executorSource: "message" });
   });
 
   it("refuses a tool value that is not an executor", () => {
-    expect(resolveExecution(input({ directive: { tool: "codexx", model: undefined } }))).toEqual({
+    expect(resolveExecution(input({ directive: { tool: "codexx", model: undefined, effort: undefined } }))).toEqual({
       ok: false,
       invalidTool: "codexx",
     });
@@ -143,7 +155,7 @@ describe("resolveExecution — the executor", () => {
 
   it("refuses without computing anything else", () => {
     const result = resolveExecution(
-      input({ directive: { tool: "gemini", model: "whatever" }, configExecutor: "codex" }),
+      input({ directive: { tool: "gemini", model: "whatever", effort: undefined }, configExecutor: "codex" }),
     );
     expect(result).toEqual({ ok: false, invalidTool: "gemini" });
   });
@@ -171,7 +183,7 @@ describe("resolveExecution — the model", () => {
   it("takes the message directive over --model", () => {
     expect(
       resolveExecution(
-        input({ directive: { tool: undefined, model: "msg" }, modelOption: "flag" }),
+        input({ directive: { tool: undefined, model: "msg", effort: undefined }, modelOption: "flag" }),
       ),
     ).toMatchObject({ model: "msg", modelSource: "message" });
   });
@@ -180,7 +192,7 @@ describe("resolveExecution — the model", () => {
     expect(
       resolveExecution(
         input({
-          directive: { tool: "codex", model: undefined },
+          directive: { tool: "codex", model: undefined, effort: undefined },
           configExecutor: "claude",
           configModels: { claude: "claude-opus-4-6", codex: "o3" },
         }),
@@ -194,7 +206,7 @@ describe("resolveExecution — the model", () => {
     expect(
       resolveExecution(
         input({
-          directive: { tool: "codex", model: undefined },
+          directive: { tool: "codex", model: undefined, effort: undefined },
           modelOption: "claude-opus-4-6",
           configExecutor: "claude",
         }),
@@ -206,7 +218,7 @@ describe("resolveExecution — the model", () => {
     expect(
       resolveExecution(
         input({
-          directive: { tool: "claude", model: undefined },
+          directive: { tool: "claude", model: undefined, effort: undefined },
           modelOption: "claude-opus-4-6",
           configExecutor: "claude",
         }),
@@ -218,7 +230,7 @@ describe("resolveExecution — the model", () => {
     expect(
       resolveExecution(
         input({
-          directive: { tool: "codex", model: "gpt-5-codex" },
+          directive: { tool: "codex", model: "gpt-5-codex", effort: undefined },
           modelOption: "claude-opus-4-6",
           configModels: { codex: "o3" },
         }),
@@ -230,7 +242,7 @@ describe("resolveExecution — the model", () => {
     expect(
       resolveExecution(
         input({
-          directive: { tool: "codex", model: undefined },
+          directive: { tool: "codex", model: undefined, effort: undefined },
           defaultExecutor: "codex",
           modelOption: "o3",
         }),
@@ -282,7 +294,7 @@ describe("resolveExecution — the effort", () => {
     expect(
       resolveExecution(
         input({
-          directive: { tool: "codex", model: undefined },
+          directive: { tool: "codex", model: undefined, effort: undefined },
           configExecutor: "claude",
           configEfforts: { claude: "max", codex: "medium" },
         }),
@@ -296,7 +308,7 @@ describe("resolveExecution — the effort", () => {
     expect(
       resolveExecution(
         input({
-          directive: { tool: "codex", model: undefined },
+          directive: { tool: "codex", model: undefined, effort: undefined },
           effortOption: "max",
           configExecutor: "claude",
         }),
@@ -308,7 +320,7 @@ describe("resolveExecution — the effort", () => {
     expect(
       resolveExecution(
         input({
-          directive: { tool: "claude", model: undefined },
+          directive: { tool: "claude", model: undefined, effort: undefined },
           effortOption: "max",
           configExecutor: "claude",
         }),
@@ -319,15 +331,47 @@ describe("resolveExecution — the effort", () => {
   it("is unaffected by a model: directive, which says nothing about the effort", () => {
     expect(
       resolveExecution(
-        input({ directive: { tool: undefined, model: "opus" }, configEfforts: { claude: "high" } }),
+        input({ directive: { tool: undefined, model: "opus", effort: undefined }, configEfforts: { claude: "high" } }),
       ),
     ).toMatchObject({ model: "opus", modelSource: "message", effort: "high", effortSource: "config" });
+  });
+
+  it("takes the level from an effort: directive over --effort and the config", () => {
+    expect(
+      resolveExecution(
+        input({
+          directive: { tool: undefined, model: undefined, effort: " max " },
+          effortOption: "low",
+          configEfforts: { claude: "high" },
+        }),
+      ),
+    ).toMatchObject({ effort: "max", effortSource: "message" });
+  });
+
+  it("keeps an effort: directive when tool: switches executor", () => {
+    expect(
+      resolveExecution(
+        input({
+          directive: { tool: "codex", model: undefined, effort: "medium" },
+          effortOption: "low",
+          configEfforts: { claude: "high", codex: "minimal" },
+        }),
+      ),
+    ).toMatchObject({ executor: "codex", effort: "medium", effortSource: "message" });
+  });
+
+  it("ignores an empty effort: value", () => {
+    expect(
+      resolveExecution(
+        input({ directive: { tool: undefined, model: undefined, effort: "  " }, effortOption: "low" }),
+      ),
+    ).toMatchObject({ effort: "low", effortSource: "option" });
   });
 
   it("is not resolved at all when the tool: value is invalid", () => {
     expect(
       resolveExecution(
-        input({ directive: { tool: "codexx", model: undefined }, configEfforts: { claude: "high" } }),
+        input({ directive: { tool: "codexx", model: undefined, effort: undefined }, configEfforts: { claude: "high" } }),
       ),
     ).toEqual({ ok: false, invalidTool: "codexx" });
   });

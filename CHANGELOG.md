@@ -10,6 +10,11 @@ see [docs/maintenance.md](docs/maintenance.md#changelog) for how to keep this fi
 
 ## [Unreleased]
 
+### Added
+
+- `do-work`: an `effort:<level>` directive in the newest message sets the reasoning effort for that turn, like
+  `model:`. It wins over `--effort` and `doWork.effort.<executor>`, and `effortSource` reports `message`.
+
 ## [0.17.0] - 2026-12-14
 
 ### Fixed

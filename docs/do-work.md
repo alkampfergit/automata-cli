@@ -86,9 +86,10 @@ An authorized account can pick the executor and the model for the turn its messa
 |---|---|
 | `tool:claude` / `tool:codex` | Run this turn with that executor. |
 | `model:<id>` | Pass that model identifier to the executor. |
+| `effort:<level>` | Pass that reasoning effort level to the executor. |
 
 ```text
-This one needs a second opinion — tool:codex model:gpt-5-codex
+This one needs a second opinion — tool:codex model:gpt-5-codex effort:high
 
 Please rework the retry logic so it backs off exponentially.
 ```
@@ -98,8 +99,8 @@ Please rework the retry logic so it backs off exponentially.
 - Matching is case-insensitive and works anywhere in the body. If a key appears more than once, the **last** occurrence wins.
 - A key must not be preceded by a word character, a hyphen or a colon, so `mytool:codex` and `no-tool:codex` are not directives.
 - `tool:` **without** `model:` uses `doWork.models.<the executor you asked for>`. A `--model` passed for the executor that was going to run is dropped when the directive switches executor, for the same reason the defaults are held per executor: a Claude identifier is not a valid Codex model.
-- The **reasoning effort** follows the executor the same way, even though no `effort:` directive exists: a switch drops `--effort` too and falls to `doWork.effort.<the executor you asked for>`, else nothing. The two executors accept different level names, so carrying `high` from a Claude default onto `codex` would be as wrong as carrying the model.
-- A `model:` value is **not validated** — automata cannot hold either executor's model catalogue. If the executor rejects it, that surfaces as an ordinary run failure.
+- `effort:` wins over `--effort` and `doWork.effort.<executor>`, and the summary and `--json` report `effortSource` as `message`. Without `effort:`, the **reasoning effort** follows the executor the same way as the model: a `tool:` switch drops `--effort` and falls to `doWork.effort.<the executor you asked for>`, else nothing. An `effort:` in the same message as a switching `tool:` still wins. The two executors accept different level names, so carrying `high` from a Claude default onto `codex` would be as wrong as carrying the model.
+- A `model:` or `effort:` value is **not validated** — automata cannot hold either executor's model catalogue. If the executor rejects it, that surfaces as an ordinary run failure.
 - The directive is **not stripped** from the conversation handed to the executor.
 - `automata implement-next` does not read directives; this is a `do-work` behaviour only.
 
@@ -333,7 +334,7 @@ When the choice came from a message the `Executor` line says so, and an item a r
 
 Every `--json` entry — in `plan`, `items` and `runs` — carries both `issue` and `pr`, either of which may be `null`: `issue` is `null` on a `pr-orphan` entry, and `pr` is `null` on an `issue-discuss` entry with no pull request.
 
-`--dry-run --json` carries the same information as `executor`, `model`, `effort`, `executorSource`, `modelSource`, `effortSource` and `refusal` on each entry of `runs`; a real tick's `--json` carries the first six on each entry of `items`. `effortSource` is never `message` — no directive names a level — but it does change to the new executor's `config` when a `tool:` directive switches executor.
+`--dry-run --json` carries the same information as `executor`, `model`, `effort`, `executorSource`, `modelSource`, `effortSource` and `refusal` on each entry of `runs`; a real tick's `--json` carries the first six on each entry of `items`. `effortSource` is `message` when an `effort:` directive set the level, and it changes to the new executor's `config` when a `tool:` directive switches executor without one.
 
 ---
 
